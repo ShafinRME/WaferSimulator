@@ -1,82 +1,93 @@
 ﻿using WaferCore;
 
-var cassette = new Cassette("C01");
-cassette.Load(5);
+Console.WriteLine("=== Equipment Controller Demo ===");
+Console.WriteLine($"Main thread id: {Environment.CurrentManagedThreadId}");
 
-Console.WriteLine("=== Wafer Simulator - Day 1 ===");
-Console.WriteLine(cassette.Summary());
-Console.WriteLine();
+var start = DateTime.Now;
+string Stamp() => $"[{(DateTime.Now - start).TotalSeconds,5:F1}s]";
 
-// Observer pattern: subscribe to every wafer's StateChanged event
-foreach (var wafer in cassette.Wafers)
+void Header(string title)
 {
-    wafer.StateChanged += (sender, e) =>
-    {
-        var w = (Wafer)sender!;
-        Console.WriteLine($"  [event] {w.Id}: {e.OldState} -> {e.NewState}");
-    };
+    Console.WriteLine();
+    Console.WriteLine($"===== {title} =====");
 }
 
-var random = new Random(42); // fixed seed, so results repeat every run
-
-Wafer? next;
-while ((next = cassette.GetNextWaiting()) != null)
+EquipmentController Build(int wafers, int? faultSlot = null)
 {
-    Console.WriteLine($"Processing {next.Id}...");
-    next.SetState(WaferState.Aligning);
+    var cassette = new Cassette("C01");
+    cassette.Load(wafers);
+
+    var c = new EquipmentController(cassette)
+    {
+        SimulatedFaultSlot = faultSlot,
+        ScanPointDelayMs = 3
+    };
+
+    // These events are raised on the worker thread, so the thread id shows which thread logs.
+    c.Message += (s, text) =>
+        Console.WriteLine($"{Stamp()} (thread {Environment.CurrentManagedThreadId}) {text}");
+    c.ToolStateChanged += (s, e) =>
+        Console.WriteLine($"{Stamp()} *** TOOL: {e.OldState} -> {e.NewState}");
+
+    return c;
+}
+
+// ------------------------------------------------------------
+Header("SCENARIO 1: normal run with Pause / Resume");
+using (var tool = Build(4))
+{
+    var w2Scanning = new ManualResetEventSlim(false);
+    tool.Message += (s, t) => { if (t.Contains("W02: scanning")) w2Scanning.Set(); };
+
+    Console.WriteLine($"Start accepted? {tool.Start()}");
+    Console.WriteLine($"Start again while running accepted? {tool.Start()}");   // expect False
+
+    w2Scanning.Wait();
+    Thread.Sleep(500);
+    Console.WriteLine($"{Stamp()} >>> operator presses PAUSE: {tool.Pause()}");
+    Thread.Sleep(2000);
+    Console.WriteLine($"{Stamp()} >>> 2 s later the state is still {tool.State}");
+    Console.WriteLine($"{Stamp()} >>> operator presses RESUME: {tool.Resume()}");
+
+    tool.WaitForWorker(120000);
+    Console.WriteLine(tool.Cassette.Summary());
+}
+
+// ------------------------------------------------------------
+Header("SCENARIO 2: Stop in the middle of a run");
+using (var tool = Build(5))
+{
+    var w2Scanning = new ManualResetEventSlim(false);
+    tool.Message += (s, t) => { if (t.Contains("W02: scanning")) w2Scanning.Set(); };
+
+    tool.Start();
+    w2Scanning.Wait();
     Thread.Sleep(300);
 
-    // Simulate one failure so we can see the Failed state
-    if (next.Slot == 3)
-    {
-        next.SetState(WaferState.Failed);
-        Console.WriteLine($"  Result: {next}");
-        Console.WriteLine();
-        continue;
-    }
-
-    next.SetState(WaferState.Scanning);
-    Thread.Sleep(500);
-
-    next.BowMicrons = Math.Round(random.NextDouble() * 60 - 30, 1);
-    next.SetState(WaferState.Done);
-    Console.WriteLine($"  Result: {next}");
-    Console.WriteLine();
+    Console.WriteLine($"{Stamp()} >>> operator presses STOP");
+    tool.Stop();
+    Console.WriteLine($"Final tool state: {tool.State}");
+    Console.WriteLine(tool.Cassette.Summary());
 }
 
-Console.WriteLine("=== Final report ===");
-Console.WriteLine(cassette.Summary());
+// ------------------------------------------------------------
+Header("SCENARIO 3: hardware fault -> Alarm -> Reset -> recover");
+using (var tool = Build(4, faultSlot: 2))
+{
+    tool.Start();
+    tool.WaitForWorker(120000);
 
-double avgBow = cassette.Wafers
-    .Where(w => w.State == WaferState.Done)
-    .Select(w => w.BowMicrons!.Value)
-    .DefaultIfEmpty(0)
-    .Average();
+    Console.WriteLine($"Tool state after the fault: {tool.State}");
+    Console.WriteLine($"Start while in Alarm accepted? {tool.Start()}");        // expect False
+    Console.WriteLine($"Reset accepted? {tool.Reset()}");                       // expect True
 
-Console.WriteLine($"Average bow of completed wafers: {avgBow:F1} um");
+    tool.SimulatedFaultSlot = null;
+    Console.WriteLine("Fault cleared. Restarting...");
+    tool.Start();
+    tool.WaitForWorker(120000);
 
+    Console.WriteLine(tool.Cassette.Summary());
+}
 
 Console.WriteLine();
-Console.WriteLine("=== LINQ experiments ===");
-
-var doneWafers = cassette.Wafers.Where(w => w.State == WaferState.Done).ToList();
-
-// 1. Wafer with the largest absolute bow
-var worst = doneWafers.OrderByDescending(w => Math.Abs(w.BowMicrons!.Value)).First();
-Console.WriteLine($"Worst bow: {worst.Id} ({worst.BowMicrons!.Value:F1} um)");
-
-// 2. Wafers out of spec
-const double limit = 20.0;
-var outOfSpec = doneWafers
-    .Where(w => Math.Abs(w.BowMicrons!.Value) > limit)
-    .Select(w => w.Id);
-Console.WriteLine($"Out of spec (|bow| > {limit} um): {string.Join(", ", outOfSpec)}");
-
-// 3. Any / All
-Console.WriteLine($"Any failed? {cassette.Wafers.Any(w => w.State == WaferState.Failed)}");
-Console.WriteLine($"All processed? {cassette.Wafers.All(w => w.State is WaferState.Done or WaferState.Failed)}");
-
-// 4. Min / Max
-double minBow = doneWafers.Min(w => w.BowMicrons!.Value);
-double maxBow = doneWafers.Max(w => w.BowMicrons!.Value);
-Console.WriteLine($"Min bow: {minBow:F1} um, Max bow: {maxBow:F1} um");
+Console.WriteLine("=== Demo finished ===");
