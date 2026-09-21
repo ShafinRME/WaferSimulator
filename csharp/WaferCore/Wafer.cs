@@ -25,8 +25,11 @@ public class Wafer
     public int Slot { get; }
     public string Id { get; }
 
-    // double? means "a number, or null if not measured yet"
+        // double? means "a number, or null if not measured yet"
     public double? BowMicrons { get; set; }
+
+    // Full scan data, kept so the UI can draw the wafer map. Null until the wafer is scanned.
+    public WaferResult? Result { get; set; }
 
     // Read-only from outside. Only SetState() can change it.
     public WaferState State => _state;

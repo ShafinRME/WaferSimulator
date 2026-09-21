@@ -19,7 +19,8 @@ public class MainForm : Form
     private readonly Button _btnPause  = MakeButton("Pause");
     private readonly Button _btnResume = MakeButton("Resume");
     private readonly Button _btnStop   = MakeButton("Stop");
-    private readonly Button _btnReset  = MakeButton("Reset");
+        private readonly Button _btnReset  = MakeButton("Reset");
+    private readonly Button _btnExport = MakeButton("Export CSV");
 
     
     private readonly CheckBox _chkFault = new()
@@ -61,15 +62,25 @@ public class MainForm : Form
     };
 
     
-    private EquipmentController? _controller;
+        private EquipmentController? _controller;
+
+        private readonly WaferMapControl _map = new() { Dock = DockStyle.Fill };
+
+    private readonly Label _lblStats = new()
+    {
+        Text = "Select a scanned wafer in the cassette list to inspect it.",
+        Dock = DockStyle.Fill,
+        TextAlign = ContentAlignment.MiddleLeft,
+        Font = new Font("Consolas", 9.5f)
+    };
 
 
     public MainForm()
     {
         Text = "Wafer Metrology Tool Simulator";
-        Width = 1000;
+        Width = 1150;
         Height = 650;
-        MinimumSize = new Size(900, 550);
+        MinimumSize = new Size(1100, 550);
         StartPosition = FormStartPosition.CenterScreen;
         Font = new Font("Segoe UI", 10);
 
@@ -78,7 +89,8 @@ public class MainForm : Form
         _btnPause.Enabled = false;
         _btnResume.Enabled = false;
         _btnStop.Enabled = false;
-        _btnReset.Enabled = false;
+                _btnReset.Enabled = false;
+        _btnExport.Enabled = false;
 
         // Slot list: columns and 25 empty rows
         _slotList.Columns.Add("Slot", 60);
@@ -122,6 +134,14 @@ public class MainForm : Form
         _btnStop.Click   += (s, e) => { _controller!.Stop();   AppendLog("Operator: Stop");   RefreshUi(); };
                 _btnReset.Click  += (s, e) => { _controller!.Reset();  AppendLog("Operator: Reset");  RefreshUi(); };
 
+        _slotList.SelectedIndexChanged += (s, e) =>
+        {
+            ShowSelectedWafer();
+            UpdateExportButton();
+        };
+
+        _btnExport.Click += (s, e) => ExportSelected();
+
         FormClosing += (s, e) =>
         {
             _controller?.Dispose();   // stops the worker thread cleanly
@@ -143,7 +163,7 @@ public class MainForm : Form
 
         bar.Controls.AddRange(new Control[]
         {
-            label, _numWafers, _btnLoad, _btnStart, _btnPause, _btnResume, _btnStop, _btnReset, _chkFault
+            label, _numWafers, _btnLoad, _btnStart, _btnPause, _btnResume, _btnStop, _btnReset, _btnExport, _chkFault
         });
         return bar;
     }
@@ -172,13 +192,13 @@ public class MainForm : Form
         right.RowStyles.Add(new RowStyle(SizeType.Percent, 40));
 
         var mapBox = new GroupBox { Text = "Wafer map", Dock = DockStyle.Fill };
-        mapBox.Controls.Add(new Label
-        {
-            Text = "Heatmap arrives on Day 4",
-            Dock = DockStyle.Fill,
-            TextAlign = ContentAlignment.MiddleCenter,
-            ForeColor = Color.Gray
-        });
+                      var mapLayout = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 2 };
+        mapLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        mapLayout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+        mapLayout.RowStyles.Add(new RowStyle(SizeType.Absolute, 28));
+        mapLayout.Controls.Add(_map, 0, 0);
+        mapLayout.Controls.Add(_lblStats, 0, 1);
+        mapBox.Controls.Add(mapLayout);
 
         var logBox = new GroupBox { Text = "Event log", Dock = DockStyle.Fill };
         logBox.Controls.Add(_log);
@@ -210,11 +230,22 @@ public class MainForm : Form
         });
 
         _controller.WaferCompleted += (s, r) => OnUi(() =>
-            AppendLog($"{r.WaferId}: measured bow {r.BowMicrons:F1} um from {r.PointCount} points"));
+            AppendLog($"{r.WaferId}: measured bow {r.BowMicrons:F1} um from {r.Points.Count} points"));
 
         // Each wafer announces its own state changes (Observer pattern from Day 1)
         foreach (var wafer in cassette.Wafers)
             wafer.StateChanged += (s, e) => OnUi(RefreshUi);
+
+                        // Follow the live scan, unless the operator picked a slot to inspect.
+        _controller.WaferCompleted += (s, r) => OnUi(() =>
+        {
+            var selected = SelectedWafer();
+            if (selected == null || selected.Id == r.WaferId)
+                ShowResult(r);
+        });
+
+        _slotList.SelectedItems.Clear();
+        ShowMessage("Select a scanned wafer in the cassette list to inspect it.");
 
         AppendLog($"Cassette loaded with {cassette.Wafers.Count()} wafers");
         RefreshUi();
@@ -271,7 +302,8 @@ public class MainForm : Form
         _btnPause.Enabled  = state == ToolState.Running;
         _btnResume.Enabled = state == ToolState.Paused;
         _btnStop.Enabled   = state is ToolState.Running or ToolState.Paused;
-        _btnReset.Enabled  = state == ToolState.Alarm;
+                _btnReset.Enabled  = state == ToolState.Alarm;
+        UpdateExportButton();
 
                 // Slot list
         _slotList.BeginUpdate();
@@ -301,6 +333,85 @@ public class MainForm : Form
         WaferState.Failed   => Color.FromArgb(245, 195, 195),   // red
         _                   => Color.FromArgb(245, 245, 245)    // empty slot: light grey
     };
+
+        // The wafer in the selected row, or null if nothing is selected or the slot is empty.
+    private Wafer? SelectedWafer()
+    {
+        if (_controller == null || _slotList.SelectedIndices.Count == 0)
+            return null;
+
+        return _controller.Cassette[_slotList.SelectedIndices[0] + 1];
+    }
+
+    private void ShowSelectedWafer()
+    {
+        // Changing selection raises the event twice (deselect, then select).
+        // The deselect has nothing selected, so we ignore it.
+        if (_controller == null || _slotList.SelectedIndices.Count == 0)
+            return;
+
+        int slot = _slotList.SelectedIndices[0] + 1;
+        var wafer = _controller.Cassette[slot];
+
+        if (wafer == null)
+            ShowMessage($"Slot {slot} is empty.");
+        else if (wafer.Result != null)
+            ShowResult(wafer.Result);
+        else
+            ShowMessage($"{wafer.Id}: {wafer.State} - no scan data.");
+    }
+
+    private void ShowResult(WaferResult r)
+    {
+        _map.Result = r;
+        _lblStats.Text =
+            $"Min {r.MinDeflection:+0.0;-0.0;0.0}   " +
+            $"Max {r.MaxDeflection:+0.0;-0.0;0.0}   " +
+            $"Mean {r.MeanDeflection:+0.0;-0.0;0.0}   " +
+            $"Range {r.RangeMicrons:F1}   (um)";
+    }
+
+    private void ShowMessage(string text)
+    {
+        _map.Result = null;
+        _lblStats.Text = text;
+    }
+
+        // Export is possible only for a selected wafer that has scan data.
+    private void UpdateExportButton()
+    {
+        _btnExport.Enabled = SelectedWafer()?.Result != null;
+    }
+
+    private void ExportSelected()
+    {
+        var wafer = SelectedWafer();
+        if (wafer?.Result == null)
+            return;
+
+        using var dialog = new SaveFileDialog
+        {
+            Title = "Export scan data",
+            Filter = "CSV files (*.csv)|*.csv",
+            FileName = $"{wafer.Id}_scan.csv",
+            DefaultExt = "csv"
+        };
+
+        if (dialog.ShowDialog(this) != DialogResult.OK)
+            return;
+
+        try
+        {
+            CsvExporter.Write(dialog.FileName, wafer.Result);
+            AppendLog($"Exported {wafer.Id} ({wafer.Result.Points.Count} points) to {dialog.FileName}");
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            // Typical causes: the file is open in Excel, or the folder is read-only.
+            MessageBox.Show(this, $"Could not write the file:\n{ex.Message}", "Export failed",
+                MessageBoxButtons.OK, MessageBoxIcon.Warning);
+        }
+    }
 
     // Only touch a cell when its text really changed, to avoid flicker.
     private static void SetIfChanged(ListViewItem.ListViewSubItem cell, string text)

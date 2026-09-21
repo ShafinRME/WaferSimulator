@@ -15,9 +15,10 @@ public class WaferAnalyzer
     {
         double sumZf = 0;      // sum of z * f
         double sumFf = 0;      // sum of f * f
-        double min = double.MaxValue;
+                double min = double.MaxValue;
         double max = double.MinValue;
         int count = 0;
+        var points = new List<ScanPoint>(400);   // private to this thread until we return it
 
         double r2Max = WaferScanner.WaferRadiusMm * WaferScanner.WaferRadiusMm;
 
@@ -30,13 +31,14 @@ public class WaferAnalyzer
             sumFf += f * f;
             min = Math.Min(min, p.DeflectionMicrons);
             max = Math.Max(max, p.DeflectionMicrons);
-            count++;
+                        count++;
+            points.Add(p);
         }
 
         if (count == 0)
             throw new InvalidOperationException($"No scan points received for {waferId}.");
 
         double bow = sumZf / sumFf;
-        return new WaferResult(waferId, bow, count, min, max);
+                return new WaferResult(waferId, bow, count, min, max, points);
     }
 }

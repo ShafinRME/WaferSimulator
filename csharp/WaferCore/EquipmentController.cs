@@ -162,7 +162,8 @@ public class EquipmentController : IDisposable
                       ?? new OperationCanceledException(token);
             }
 
-            wafer.BowMicrons = Math.Round(result.BowMicrons, 1);
+                       wafer.BowMicrons = Math.Round(result.BowMicrons, 1);
+            wafer.Result = result;   // set BEFORE the state change, so anyone reacting to Done can already read it
             wafer.SetState(WaferState.Done);
             Log($"{wafer.Id}: done, bow {wafer.BowMicrons:F1} um");
             WaferCompleted?.Invoke(this, result);
