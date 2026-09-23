@@ -1,4 +1,5 @@
 using WaferCore;
+using WaferCore.Comms;
 
 namespace WaferUI;
 
@@ -62,9 +63,17 @@ public class MainForm : Form
     };
 
     
-        private EquipmentController? _controller;
+           private EquipmentController? _controller;
+    private EquipmentServer? _server;
 
-        private readonly WaferMapControl _map = new() { Dock = DockStyle.Fill };
+    private readonly CheckBox _chkServer = new()
+    {
+        Text = "Server (port 5555)",
+        AutoSize = true,
+        Margin = new Padding(16, 14, 0, 0)
+    };
+
+    private readonly WaferMapControl _map = new() { Dock = DockStyle.Fill };
 
     private readonly Label _lblStats = new()
     {
@@ -140,11 +149,18 @@ public class MainForm : Form
             UpdateExportButton();
         };
 
-        _btnExport.Click += (s, e) => ExportSelected();
+                _btnExport.Click += (s, e) => ExportSelected();
 
-        FormClosing += (s, e) =>
+        _chkServer.CheckedChanged += (s, e) =>
+        {
+            if (_chkServer.Checked) StartServer();
+            else StopServer();
+        };
+
+               FormClosing += (s, e) =>
         {
             _controller?.Dispose();   // stops the worker thread cleanly
+            _server?.Dispose();       // stops the listener and any connected host
         };
 
     }
@@ -163,7 +179,7 @@ public class MainForm : Form
 
         bar.Controls.AddRange(new Control[]
         {
-            label, _numWafers, _btnLoad, _btnStart, _btnPause, _btnResume, _btnStop, _btnReset, _btnExport, _chkFault
+                        label, _numWafers, _btnLoad, _btnStart, _btnPause, _btnResume, _btnStop, _btnReset, _btnExport, _chkFault, _chkServer
         });
         return bar;
     }
@@ -232,9 +248,24 @@ public class MainForm : Form
         _controller.WaferCompleted += (s, r) => OnUi(() =>
             AppendLog($"{r.WaferId}: measured bow {r.BowMicrons:F1} um from {r.Points.Count} points"));
 
-        // Each wafer announces its own state changes (Observer pattern from Day 1)
+               // Each wafer announces its own state changes (Observer pattern from Day 1)
         foreach (var wafer in cassette.Wafers)
             wafer.StateChanged += (s, e) => OnUi(RefreshUi);
+
+        // Report to the host, if one is connected. Publish() is safe to call from any
+        // thread and simply does nothing when there is no host.
+        _controller.WaferCompleted += (s, r) =>
+            _server?.PublishEvent(Secs.CeidWaferScanComplete, ("WAFER", r.WaferId), ("BOW_UM", r.BowMicrons.ToString("F1")));
+
+        _controller.ToolStateChanged += (s, e) =>
+        {
+            _server?.PublishEvent(Secs.CeidToolStateChanged, ("STATE", e.NewState.ToString()));
+
+            if (e.NewState == ToolState.Alarm)
+                _server?.PublishAlarm(Secs.AlidProcessFault, "Process fault", isSet: true);
+            else if (e.OldState == ToolState.Alarm)
+                _server?.PublishAlarm(Secs.AlidProcessFault, "Process fault cleared", isSet: false);
+        };
 
                         // Follow the live scan, unless the operator picked a slot to inspect.
         _controller.WaferCompleted += (s, r) => OnUi(() =>
@@ -334,7 +365,66 @@ public class MainForm : Form
         _                   => Color.FromArgb(245, 245, 245)    // empty slot: light grey
     };
 
-        // The wafer in the selected row, or null if nothing is selected or the slot is empty.
+           private void StartServer()
+    {
+        _server = new EquipmentServer(port: 5555, model: "FSM-SIM-128", softRev: "0.5", commandHandler: HandleRemoteCommand);
+        _server.Log += (s, text) => OnUi(() => AppendLog($"[server] {text}"));
+        _server.HostConnectionChanged += (s, connected) =>
+            OnUi(() => AppendLog(connected ? "Host connected." : "Host disconnected."));
+
+        try
+        {
+            _server.Start();
+            AppendLog($"Server started on port {_server.Port}.");
+        }
+        catch (Exception ex) when (ex is System.Net.Sockets.SocketException or InvalidOperationException)
+        {
+            AppendLog($"Could not start the server: {ex.Message}");
+            _server = null;
+            _chkServer.Checked = false;
+        }
+    }
+
+    private void StopServer()
+    {
+        _server?.Dispose();
+        _server = null;
+        AppendLog("Server stopped.");
+    }
+
+    /// <summary>
+    /// Runs on the server's own thread, NOT the UI thread. Only touches the controller
+    /// (thread-safe by design) and never touches a Control directly.
+    /// </summary>
+    private int HandleRemoteCommand(string rcmd)
+    {
+        if (_controller == null)
+            return Secs.HcackCannotPerformNow;
+
+        bool ok = rcmd switch
+        {
+            Secs.CmdStart  => _controller.Start(),
+            Secs.CmdStop   => Exec(_controller.Stop),
+            Secs.CmdPause  => _controller.Pause(),
+            Secs.CmdResume => _controller.Resume(),
+            Secs.CmdReset  => _controller.Reset(),
+            _              => false
+        };
+
+        if (rcmd is Secs.CmdStart or Secs.CmdStop or Secs.CmdPause or Secs.CmdResume or Secs.CmdReset)
+            return ok ? Secs.HcackOk : Secs.HcackCannotPerformNow;
+
+        return Secs.HcackUnknownCommand;
+    }
+
+    // Stop() returns void, so this adapts it to the bool-returning pattern above.
+    private static bool Exec(Action action)
+    {
+        action();
+        return true;
+    }
+
+    // The wafer in the selected row, or null if nothing is selected or the slot is empty.
     private Wafer? SelectedWafer()
     {
         if (_controller == null || _slotList.SelectedIndices.Count == 0)
